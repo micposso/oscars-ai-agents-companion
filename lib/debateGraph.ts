@@ -1,10 +1,49 @@
 import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
 import { createReactAgent } from "@langchain/langgraph/prebuilt";
 import { BaseMessage, HumanMessage } from "@langchain/core/messages";
+import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
+import { Serialized } from "@langchain/core/load/serializable";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOpenAI } from "@langchain/openai";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { agentTools, getCitations } from "./tools";
+
+// ─── Logger ───────────────────────────────────────────────────────────────────
+
+function ts() {
+  return new Date().toISOString().slice(11, 19); // HH:MM:SS
+}
+
+class AgentLogger extends BaseCallbackHandler {
+  name = "AgentLogger";
+  private label: string;
+  private toolCallCount = 0;
+
+  constructor(label: string) {
+    super();
+    this.label = label;
+  }
+
+  override handleToolStart(tool: Serialized, input: string) {
+    this.toolCallCount++;
+    const toolName = tool.id?.[tool.id.length - 1] ?? "tool";
+    const preview = input.length > 80 ? input.slice(0, 80) + "…" : input;
+    console.log(`  [${ts()}] ${this.label} → ${toolName}("${preview}")`);
+  }
+
+  override handleToolEnd(output: string) {
+    const preview = output.length > 120 ? output.slice(0, 120) + "…" : output;
+    console.log(`  [${ts()}] ${this.label} ← result: ${preview}`);
+  }
+
+  override handleLLMStart() {
+    console.log(`  [${ts()}] ${this.label} · thinking…`);
+  }
+
+  get callCount() {
+    return this.toolCallCount;
+  }
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -187,23 +226,27 @@ Use the exact nominee titles as keys.`;
 async function claudeAgentNode(
   state: DebateStateType
 ): Promise<Partial<DebateStateType>> {
-  const model = new ChatAnthropic({
-    model: "claude-sonnet-4-6",
-    temperature: 0.7,
-  });
+  console.log(`\n[${ts()}] ▶ THE CINEPHILE (Claude Sonnet) starting…`);
 
+  const logger = new AgentLogger("Cinephile");
+  const model = new ChatAnthropic({ model: "claude-sonnet-4-6", temperature: 0.7 });
   const agent = createReactAgent({ llm: model, tools: agentTools, prompt: CLAUDE_PROMPT });
-
   const userMessage = `${nomineesContext(state.nominees)}${priorArgumentsContext(state.arguments)}\n\nResearch these nominees and make your case for which deserves to win.`;
 
-  const result = await agent.invoke({ messages: [new HumanMessage(userMessage)] });
+  const result = await agent.invoke(
+    { messages: [new HumanMessage(userMessage)] },
+    { callbacks: [logger] }
+  );
 
   const last = result.messages[result.messages.length - 1];
   const text = extractText(last.content);
   const sources = (getCitations()["claude"] ?? []).map((c) => c.url);
+  const score = parseScore(text);
+
+  console.log(`[${ts()}] ✔ THE CINEPHILE done — ${logger.callCount} tool calls · confidence ${score}/10`);
 
   return {
-    arguments: { ...state.arguments, claude: { text, sources, score: parseScore(text) } },
+    arguments: { ...state.arguments, claude: { text, sources, score } },
     messages: [last],
     unverified_claims: parseUnverifiedClaims(text),
   };
@@ -212,20 +255,27 @@ async function claudeAgentNode(
 async function gptAgentNode(
   state: DebateStateType
 ): Promise<Partial<DebateStateType>> {
-  const model = new ChatOpenAI({ model: "gpt-4o", temperature: 0.7 });
+  console.log(`\n[${ts()}] ▶ THE CONTRARIAN (GPT-4.1) starting…`);
 
+  const logger = new AgentLogger("Contrarian");
+  const model = new ChatOpenAI({ model: "gpt-4.1", temperature: 0.7 });
   const agent = createReactAgent({ llm: model, tools: agentTools, prompt: GPT_PROMPT });
-
   const userMessage = `${nomineesContext(state.nominees)}${priorArgumentsContext(state.arguments)}\n\nResearch these nominees and make your contrarian case for which will actually win.`;
 
-  const result = await agent.invoke({ messages: [new HumanMessage(userMessage)] });
+  const result = await agent.invoke(
+    { messages: [new HumanMessage(userMessage)] },
+    { callbacks: [logger] }
+  );
 
   const last = result.messages[result.messages.length - 1];
   const text = extractText(last.content);
   const sources = (getCitations()["gpt"] ?? []).map((c) => c.url);
+  const score = parseScore(text);
+
+  console.log(`[${ts()}] ✔ THE CONTRARIAN done — ${logger.callCount} tool calls · confidence ${score}/10`);
 
   return {
-    arguments: { ...state.arguments, gpt: { text, sources, score: parseScore(text) } },
+    arguments: { ...state.arguments, gpt: { text, sources, score } },
     messages: [last],
     unverified_claims: parseUnverifiedClaims(text),
   };
@@ -234,20 +284,27 @@ async function gptAgentNode(
 async function geminiAgentNode(
   state: DebateStateType
 ): Promise<Partial<DebateStateType>> {
-  const model = new ChatGoogleGenerativeAI({ model: "gemini-1.5-pro", temperature: 0.7 });
+  console.log(`\n[${ts()}] ▶ THE POPULIST (Gemini 2.5 Pro) starting…`);
 
+  const logger = new AgentLogger("Populist");
+  const model = new ChatGoogleGenerativeAI({ model: "gemini-2.5-pro", temperature: 0.7 });
   const agent = createReactAgent({ llm: model, tools: agentTools, prompt: GEMINI_PROMPT });
-
   const userMessage = `${nomineesContext(state.nominees)}${priorArgumentsContext(state.arguments)}\n\nResearch these nominees and make your populist case based on audience reception and cultural momentum.`;
 
-  const result = await agent.invoke({ messages: [new HumanMessage(userMessage)] });
+  const result = await agent.invoke(
+    { messages: [new HumanMessage(userMessage)] },
+    { callbacks: [logger] }
+  );
 
   const last = result.messages[result.messages.length - 1];
   const text = extractText(last.content);
   const sources = (getCitations()["gemini"] ?? []).map((c) => c.url);
+  const score = parseScore(text);
+
+  console.log(`[${ts()}] ✔ THE POPULIST done — ${logger.callCount} tool calls · confidence ${score}/10`);
 
   return {
-    arguments: { ...state.arguments, gemini: { text, sources, score: parseScore(text) } },
+    arguments: { ...state.arguments, gemini: { text, sources, score } },
     messages: [last],
     unverified_claims: parseUnverifiedClaims(text),
   };
@@ -256,9 +313,10 @@ async function geminiAgentNode(
 async function oddsmakerAgentNode(
   state: DebateStateType
 ): Promise<Partial<DebateStateType>> {
-  // Oddsmaker uses GPT-4o-mini — it's a synthesis task, not a deep research task
-  const model = new ChatOpenAI({ model: "gpt-4o-mini", temperature: 0.3 });
+  console.log(`\n[${ts()}] ▶ THE ODDSMAKER (GPT-4o-mini) synthesizing…`);
 
+  const logger = new AgentLogger("Oddsmaker");
+  const model = new ChatOpenAI({ model: "gpt-4o-mini", temperature: 0.3 });
   const agent = createReactAgent({ llm: model, tools: agentTools, prompt: ODDSMAKER_PROMPT });
 
   const { claude, gpt, gemini } = state.arguments;
@@ -276,16 +334,19 @@ ${gemini.text}
 
 Synthesize these arguments and assign win probabilities to each nominee.`;
 
-  const result = await agent.invoke({ messages: [new HumanMessage(summaryMessage)] });
+  const result = await agent.invoke(
+    { messages: [new HumanMessage(summaryMessage)] },
+    { callbacks: [logger] }
+  );
 
   const last = result.messages[result.messages.length - 1];
   const text = extractText(last.content);
   const odds = parseOdds(text, state.nominees);
 
-  return {
-    odds,
-    messages: [last],
-  };
+  const winner = Object.entries(odds).sort(([, a], [, b]) => b - a)[0];
+  console.log(`[${ts()}] ✔ THE ODDSMAKER done — predicted winner: ${winner?.[0]} (${((winner?.[1] ?? 0) * 100).toFixed(1)}%)`);
+
+  return { odds, messages: [last] };
 }
 
 // ─── Graph ────────────────────────────────────────────────────────────────────
