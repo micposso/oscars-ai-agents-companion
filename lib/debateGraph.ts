@@ -1,0 +1,304 @@
+import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
+import { createReactAgent } from "@langchain/langgraph/prebuilt";
+import { BaseMessage, HumanMessage } from "@langchain/core/messages";
+import { ChatAnthropic } from "@langchain/anthropic";
+import { ChatOpenAI } from "@langchain/openai";
+import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { agentTools, getCitations } from "./tools";
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+export type AgentArgument = {
+  text: string;
+  sources: string[];
+  score: number;
+};
+
+// ─── State ────────────────────────────────────────────────────────────────────
+
+export const DebateState = Annotation.Root({
+  nominees: Annotation<string[]>({
+    reducer: (_, b) => b,
+    default: () => [],
+  }),
+  arguments: Annotation<{
+    claude: AgentArgument;
+    gpt: AgentArgument;
+    gemini: AgentArgument;
+  }>({
+    reducer: (a, b) => ({ ...a, ...b }),
+    default: () => ({
+      claude: { text: "", sources: [], score: 0 },
+      gpt: { text: "", sources: [], score: 0 },
+      gemini: { text: "", sources: [], score: 0 },
+    }),
+  }),
+  odds: Annotation<Record<string, number>>({
+    reducer: (_, b) => b,
+    default: () => ({}),
+  }),
+  unverified_claims: Annotation<string[]>({
+    reducer: (a, b) => [...a, ...b],
+    default: () => [],
+  }),
+  messages: Annotation<BaseMessage[]>({
+    reducer: (a, b) => a.concat(b),
+    default: () => [],
+  }),
+});
+
+export type DebateStateType = typeof DebateState.State;
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+export function parseScore(text: string): number {
+  const match = text.match(/CONFIDENCE[:\s]+(-?\d+(?:\.\d+)?)\s*\/\s*10/i);
+  if (match) return Math.min(10, Math.max(0, parseFloat(match[1])));
+  return 7;
+}
+
+export function parseUnverifiedClaims(text: string): string[] {
+  const matches = Array.from(text.matchAll(/UNVERIFIED:\s*(.+)/gi));
+  return matches.map((m) => m[1].trim());
+}
+
+export function parseOdds(text: string, nominees: string[]): Record<string, number> {
+  const match = text.match(/ODDS_JSON:\s*(\{[\s\S]*?\})/);
+  if (match) {
+    try {
+      const raw = JSON.parse(match[1]) as Record<string, number>;
+      const total = Object.values(raw).reduce((a, b) => a + b, 0);
+      if (total > 0) {
+        return Object.fromEntries(
+          Object.entries(raw).map(([k, v]) => [k, v / total])
+        );
+      }
+    } catch {
+      // fall through to equal distribution
+    }
+  }
+  const equal = 1 / Math.max(nominees.length, 1);
+  return Object.fromEntries(nominees.map((n) => [n, equal]));
+}
+
+function nomineesContext(nominees: string[]): string {
+  return `Nominees under debate:\n${nominees.map((n, i) => `${i + 1}. ${n}`).join("\n")}`;
+}
+
+function priorArgumentsContext(
+  args: DebateStateType["arguments"]
+): string {
+  const sections: string[] = [];
+  if (args.claude.text)
+    sections.push(`THE CINEPHILE (Claude) argued:\n${args.claude.text}`);
+  if (args.gpt.text)
+    sections.push(`THE CONTRARIAN (GPT-4o) argued:\n${args.gpt.text}`);
+  if (args.gemini.text)
+    sections.push(`THE POPULIST (Gemini) argued:\n${args.gemini.text}`);
+  if (sections.length === 0) return "";
+  return `\n\nPrior arguments in this debate:\n\n${sections.join("\n\n---\n\n")}`;
+}
+
+function extractText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (typeof c === "string" ? c : (c as { text?: string }).text ?? ""))
+      .join("");
+  }
+  return JSON.stringify(content);
+}
+
+// ─── System Prompts ───────────────────────────────────────────────────────────
+
+const CLAUDE_PROMPT = `\
+You are "The Cinephile" — a passionate film critic who judges Oscar nominees on artistic merit, \
+cinematography, directorial vision, and filmmaker pedigree. You believe great cinema is a visual art \
+form first, and awards should honour craft over commerce.
+
+Your job:
+1. Use web_search to research the nominees: look for cinematography reviews, critical essays, \
+   director track records, and technical achievements.
+2. Use challenge_claim to directly rebut any prior argument you find artistically naive or factually wrong.
+3. Use cite_source (agent_name: "claude") for every meaningful source you reference.
+4. Decide for yourself how many searches you need — stop when you feel confident in your position.
+
+Write your final argument in 3–5 paragraphs. End with exactly these two lines:
+CONFIDENCE: X/10
+(replace X with your certainty 1–10 that your pick will win)
+
+If any prior argument contains a claim you cannot verify, flag it like this:
+UNVERIFIED: <the exact claim>`;
+
+const GPT_PROMPT = `\
+You are "The Contrarian" — a sharp analyst who lives for upsets, understands Academy voting blocs, \
+guild dynamics, and historical voting patterns. Consensus bores you. You find the angles everyone \
+else misses.
+
+Your job:
+1. Use web_search to research Academy voting history, precursor results (SAG, DGA, PGA, BAFTA), \
+   box office performance, and any political dynamics in the Academy this year.
+2. Use challenge_claim to aggressively challenge any prior argument that ignores voting reality \
+   or relies purely on critical consensus.
+3. Use cite_source (agent_name: "gpt") for every meaningful source you reference.
+4. Decide for yourself how many searches you need — stop when you feel confident in your position.
+
+Write your final argument in 3–5 paragraphs. End with exactly these two lines:
+CONFIDENCE: X/10
+
+If any prior argument contains a claim you cannot verify, flag it like this:
+UNVERIFIED: <the exact claim>`;
+
+const GEMINI_PROMPT = `\
+You are "The Populist" — a culture critic who tracks audience scores, social media buzz, \
+awards season momentum, and the broader cultural conversation. You believe the best films \
+resonate with real people, not just critics.
+
+Your job:
+1. Use web_search to research Rotten Tomatoes / Letterboxd audience scores, Google Trends data, \
+   social media sentiment, and awards season momentum for each nominee.
+2. Use challenge_claim to challenge any argument that dismisses popular sentiment or audience \
+   connection as irrelevant to Oscar outcomes.
+3. Use cite_source (agent_name: "gemini") for every meaningful source you reference.
+4. Decide for yourself how many searches you need — stop when you feel confident in your position.
+
+Write your final argument in 3–5 paragraphs. End with exactly these two lines:
+CONFIDENCE: X/10
+
+If any prior argument contains a claim you cannot verify, flag it like this:
+UNVERIFIED: <the exact claim>`;
+
+const ODDSMAKER_PROMPT = `\
+You are "The Oddsmaker" — a quantitative forecaster who synthesizes all debate arguments and \
+assigns win probabilities to each nominee. You are dispassionate and data-driven.
+
+Your job:
+1. Read all three critics' arguments and their confidence scores.
+2. Optionally use web_search to cross-check current prediction markets (Gold Derby, Metacritic, etc.).
+3. Assign a win probability (0.0–1.0) to each nominee. Probabilities MUST sum to 1.0.
+
+Write a brief (2–3 paragraph) synthesis explaining your reasoning. Then end with exactly:
+ODDS_JSON: {"Nominee Title": 0.35, "Another Title": 0.40, ...}
+
+Use the exact nominee titles as keys.`;
+
+// ─── Agent Nodes ──────────────────────────────────────────────────────────────
+
+async function claudeAgentNode(
+  state: DebateStateType
+): Promise<Partial<DebateStateType>> {
+  const model = new ChatAnthropic({
+    model: "claude-sonnet-4-6",
+    temperature: 0.7,
+  });
+
+  const agent = createReactAgent({ llm: model, tools: agentTools, prompt: CLAUDE_PROMPT });
+
+  const userMessage = `${nomineesContext(state.nominees)}${priorArgumentsContext(state.arguments)}\n\nResearch these nominees and make your case for which deserves to win.`;
+
+  const result = await agent.invoke({ messages: [new HumanMessage(userMessage)] });
+
+  const last = result.messages[result.messages.length - 1];
+  const text = extractText(last.content);
+  const sources = (getCitations()["claude"] ?? []).map((c) => c.url);
+
+  return {
+    arguments: { ...state.arguments, claude: { text, sources, score: parseScore(text) } },
+    messages: [last],
+    unverified_claims: parseUnverifiedClaims(text),
+  };
+}
+
+async function gptAgentNode(
+  state: DebateStateType
+): Promise<Partial<DebateStateType>> {
+  const model = new ChatOpenAI({ model: "gpt-4o", temperature: 0.7 });
+
+  const agent = createReactAgent({ llm: model, tools: agentTools, prompt: GPT_PROMPT });
+
+  const userMessage = `${nomineesContext(state.nominees)}${priorArgumentsContext(state.arguments)}\n\nResearch these nominees and make your contrarian case for which will actually win.`;
+
+  const result = await agent.invoke({ messages: [new HumanMessage(userMessage)] });
+
+  const last = result.messages[result.messages.length - 1];
+  const text = extractText(last.content);
+  const sources = (getCitations()["gpt"] ?? []).map((c) => c.url);
+
+  return {
+    arguments: { ...state.arguments, gpt: { text, sources, score: parseScore(text) } },
+    messages: [last],
+    unverified_claims: parseUnverifiedClaims(text),
+  };
+}
+
+async function geminiAgentNode(
+  state: DebateStateType
+): Promise<Partial<DebateStateType>> {
+  const model = new ChatGoogleGenerativeAI({ model: "gemini-1.5-pro", temperature: 0.7 });
+
+  const agent = createReactAgent({ llm: model, tools: agentTools, prompt: GEMINI_PROMPT });
+
+  const userMessage = `${nomineesContext(state.nominees)}${priorArgumentsContext(state.arguments)}\n\nResearch these nominees and make your populist case based on audience reception and cultural momentum.`;
+
+  const result = await agent.invoke({ messages: [new HumanMessage(userMessage)] });
+
+  const last = result.messages[result.messages.length - 1];
+  const text = extractText(last.content);
+  const sources = (getCitations()["gemini"] ?? []).map((c) => c.url);
+
+  return {
+    arguments: { ...state.arguments, gemini: { text, sources, score: parseScore(text) } },
+    messages: [last],
+    unverified_claims: parseUnverifiedClaims(text),
+  };
+}
+
+async function oddsmakerAgentNode(
+  state: DebateStateType
+): Promise<Partial<DebateStateType>> {
+  // Oddsmaker uses GPT-4o-mini — it's a synthesis task, not a deep research task
+  const model = new ChatOpenAI({ model: "gpt-4o-mini", temperature: 0.3 });
+
+  const agent = createReactAgent({ llm: model, tools: agentTools, prompt: ODDSMAKER_PROMPT });
+
+  const { claude, gpt, gemini } = state.arguments;
+  const summaryMessage = `\
+${nomineesContext(state.nominees)}
+
+THE CINEPHILE argued (confidence ${claude.score}/10):
+${claude.text}
+
+THE CONTRARIAN argued (confidence ${gpt.score}/10):
+${gpt.text}
+
+THE POPULIST argued (confidence ${gemini.score}/10):
+${gemini.text}
+
+Synthesize these arguments and assign win probabilities to each nominee.`;
+
+  const result = await agent.invoke({ messages: [new HumanMessage(summaryMessage)] });
+
+  const last = result.messages[result.messages.length - 1];
+  const text = extractText(last.content);
+  const odds = parseOdds(text, state.nominees);
+
+  return {
+    odds,
+    messages: [last],
+  };
+}
+
+// ─── Graph ────────────────────────────────────────────────────────────────────
+
+const workflow = new StateGraph(DebateState)
+  .addNode("claudeAgent", claudeAgentNode)
+  .addNode("gptAgent", gptAgentNode)
+  .addNode("geminiAgent", geminiAgentNode)
+  .addNode("oddsmakerAgent", oddsmakerAgentNode)
+  .addEdge(START, "claudeAgent")
+  .addEdge("claudeAgent", "gptAgent")
+  .addEdge("gptAgent", "geminiAgent")
+  .addEdge("geminiAgent", "oddsmakerAgent")
+  .addEdge("oddsmakerAgent", END);
+
+export const debateGraph = workflow.compile();
