@@ -1,36 +1,188 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Oscar Night AI
 
-## Getting Started
+Three AI critics debate the 2026 Oscar nominees in real time. Each agent autonomously searches the web, challenges opposing arguments, and cites sources — then a fourth agent synthesizes the debate into win-probability odds.
 
-First, run the development server:
+---
+
+## How it works
+
+### Agentic workflow
+
+```
+START
+  │
+  ▼
+┌─────────────────────────────────────────────────────┐
+│  claudeAgent — "The Cinephile" (Claude Sonnet 4.6)  │
+│  Focuses on: artistic merit, cinematography,         │
+│  directorial vision, filmmaker pedigree              │
+└──────────────────────────┬──────────────────────────┘
+                           │ writes argument to state
+                           ▼
+┌─────────────────────────────────────────────────────┐
+│  gptAgent — "The Contrarian" (GPT-4.1)              │
+│  Focuses on: Academy voting history, guild blocs,   │
+│  precursor results, box office, upsets              │
+│  Reads: Claude's argument — can challenge it        │
+└──────────────────────────┬──────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────┐
+│  geminiAgent — "The Populist" (Gemini 2.5 Pro)      │
+│  Focuses on: audience scores, social buzz,          │
+│  awards momentum, cultural zeitgeist                │
+│  Reads: Claude + GPT arguments — can challenge both │
+└──────────────────────────┬──────────────────────────┘
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────┐
+│  oddsmakerAgent — "The Oddsmaker" (GPT-4o-mini)     │
+│  Reads all three arguments + confidence scores,     │
+│  optionally checks prediction markets,              │
+│  outputs normalized win probabilities               │
+└──────────────────────────┬──────────────────────────┘
+                           │
+                          END
+```
+
+Each of the first three agents runs as a **LangGraph ReAct agent** — it decides autonomously how many tool calls to make before settling on a final argument. The agents share three tools:
+
+| Tool | What it does |
+|------|-------------|
+| `web_search` | Calls Tavily Search, returns top 3 results with title, URL, snippet |
+| `challenge_claim` | Appends "counter-evidence OR criticism" to a query, used to rebut prior arguments |
+| `cite_source` | Records a URL + summary into a per-agent citations map |
+
+The final state shape passed through the graph:
+
+```ts
+{
+  nominees: string[],
+  arguments: {
+    claude:  { text, sources, score },
+    gpt:     { text, sources, score },
+    gemini:  { text, sources, score },
+  },
+  odds: Record<string, number>,   // nominee → win probability
+  unverified_claims: string[],    // claims flagged by agents
+  messages: BaseMessage[],
+}
+```
+
+### UI
+
+The frontend (`app/page.tsx`) connects to `POST /api/debate` and consumes a **Server-Sent Events (SSE)** stream. As events arrive, the UI updates in real time:
+
+- Each agent card shows an animated waveform while active
+- Tool calls appear inline as chips: `🔍 Searched: "…"` / `⚡ Challenged: "…"`
+- Agent arguments stream in token by token with a fade-in
+- The odds bar chart animates in when the Oddsmaker finishes
+- ElevenLabs audio auto-plays when a `voice` event arrives
+
+---
+
+## Setup
+
+### 1. Clone and install
+
+```bash
+git clone <repo>
+cd oscar-night-ai
+npm install
+```
+
+### 2. Configure API keys
+
+Copy `.env.local` and fill in your keys:
+
+```env
+ANTHROPIC_API_KEY=sk-ant-...
+OPENAI_API_KEY=sk-...
+GOOGLE_API_KEY=AIza...
+TAVILY_API_KEY=tvly-...
+ELEVENLABS_API_KEY=...
+```
+
+- **Anthropic** — [console.anthropic.com](https://console.anthropic.com)
+- **OpenAI** — [platform.openai.com](https://platform.openai.com)
+- **Google AI** — [aistudio.google.com](https://aistudio.google.com) — billing must be enabled for `gemini-2.5-pro`
+- **Tavily** — [app.tavily.com](https://app.tavily.com)
+- **ElevenLabs** — [elevenlabs.io](https://elevenlabs.io) (optional — only needed for voice)
+
+### 3. Run the dev server
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000), pick a category, click **Start Debate**.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+---
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Run from the command line
 
-## Learn More
+To run a debate and print results to the console without the UI:
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+# Best Picture (default)
+npx tsx --env-file=.env.local scripts/runDebate.ts
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+# Any other category
+CATEGORY="Directing" npx tsx --env-file=.env.local scripts/runDebate.ts
+CATEGORY="Actor in a Leading Role" npx tsx --env-file=.env.local scripts/runDebate.ts
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+---
 
-## Deploy on Vercel
+## Tests
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```bash
+npm test              # run all tests once
+npm run test:watch    # watch mode
+npm run test:ui       # browser UI
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Tests use **Vitest** with mocked LLM clients — no API calls or keys required. Covers:
+
+- `lib/tools.ts` — live integration tests against Tavily (requires `TAVILY_API_KEY`)
+- `lib/debateGraph.ts` — unit tests for parsers, state reducers, and full graph flow with mocked agents
+
+---
+
+## Project structure
+
+```
+oscar-night-ai/
+├── app/
+│   ├── page.tsx          # debate UI (SSE client, 3-column layout)
+│   └── api/debate/
+│       └── route.ts      # SSE endpoint — runs the LangGraph debate
+├── lib/
+│   ├── debateGraph.ts    # LangGraph StateGraph — 4 agent nodes
+│   └── tools.ts          # web_search, challenge_claim, cite_source
+├── data/
+│   └── nominees.ts       # 2026 Oscar nominees by category
+├── scripts/
+│   └── runDebate.ts      # CLI runner
+└── __tests__/
+    ├── tools.test.ts
+    └── debateGraph.test.ts
+```
+
+---
+
+## Adding nominees for future years
+
+Edit `data/nominees.ts` and add a new entry to the `ceremonies` array:
+
+```ts
+{
+  year: 2027,
+  categories: {
+    "Best Picture": ["Film A", "Film B", ...],
+    // ...
+  }
+}
+```
+
+Then update `YEAR` in `scripts/runDebate.ts` and `listCategories(2026)` in `app/page.tsx`.

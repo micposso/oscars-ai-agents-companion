@@ -3,10 +3,12 @@ import { createReactAgent } from "@langchain/langgraph/prebuilt";
 import { BaseMessage, HumanMessage } from "@langchain/core/messages";
 import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import { Serialized } from "@langchain/core/load/serializable";
+import { LLMResult } from "@langchain/core/outputs";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOpenAI } from "@langchain/openai";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { agentTools, getCitations } from "./tools";
+import { generateAgentVoice } from "./voiceService";
 
 // ─── Logger ───────────────────────────────────────────────────────────────────
 
@@ -14,10 +16,14 @@ function ts() {
   return new Date().toISOString().slice(11, 19); // HH:MM:SS
 }
 
+type TokenUsage = { input: number; output: number; total: number };
+
 class AgentLogger extends BaseCallbackHandler {
   name = "AgentLogger";
   private label: string;
   private toolCallCount = 0;
+  private llmCallCount = 0;
+  private usage: TokenUsage = { input: 0, output: 0, total: 0 };
 
   constructor(label: string) {
     super();
@@ -37,12 +43,47 @@ class AgentLogger extends BaseCallbackHandler {
   }
 
   override handleLLMStart() {
-    console.log(`  [${ts()}] ${this.label} · thinking…`);
+    this.llmCallCount++;
+    console.log(`  [${ts()}] ${this.label} · thinking… (LLM call #${this.llmCallCount})`);
   }
 
-  get callCount() {
-    return this.toolCallCount;
+  override handleLLMEnd(output: LLMResult) {
+    // Each provider surfaces token counts differently
+    const meta = output.llmOutput ?? {};
+
+    // Anthropic: meta.usage.input_tokens / output_tokens
+    // OpenAI:    meta.tokenUsage.promptTokens / completionTokens / totalTokens
+    // Gemini:    meta.usage.promptTokenCount / candidatesTokenCount / totalTokenCount
+    const input: number =
+      meta?.usage?.input_tokens ??
+      meta?.tokenUsage?.promptTokens ??
+      meta?.usage?.promptTokenCount ??
+      0;
+
+    const output_: number =
+      meta?.usage?.output_tokens ??
+      meta?.tokenUsage?.completionTokens ??
+      meta?.usage?.candidatesTokenCount ??
+      0;
+
+    const total: number =
+      meta?.tokenUsage?.totalTokens ??
+      meta?.usage?.totalTokenCount ??
+      input + output_;
+
+    this.usage.input += input;
+    this.usage.output += output_;
+    this.usage.total += total;
+
+    if (input > 0 || output_ > 0) {
+      console.log(
+        `  [${ts()}] ${this.label} · tokens — in: ${input.toLocaleString()}  out: ${output_.toLocaleString()}  total: ${total.toLocaleString()}`
+      );
+    }
   }
+
+  get callCount() { return this.toolCallCount; }
+  get tokens() { return this.usage; }
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -56,6 +97,10 @@ export type AgentArgument = {
 // ─── State ────────────────────────────────────────────────────────────────────
 
 export const DebateState = Annotation.Root({
+  runId: Annotation<string>({
+    reducer: (_, b) => b,
+    default: () => "",
+  }),
   nominees: Annotation<string[]>({
     reducer: (_, b) => b,
     default: () => [],
@@ -79,6 +124,14 @@ export const DebateState = Annotation.Root({
   unverified_claims: Annotation<string[]>({
     reducer: (a, b) => [...a, ...b],
     default: () => [],
+  }),
+  audioUrls: Annotation<Record<string, string>>({
+    reducer: (a, b) => ({ ...a, ...b }),
+    default: () => ({}),
+  }),
+  tokenUsage: Annotation<Record<string, TokenUsage>>({
+    reducer: (a, b) => ({ ...a, ...b }),
+    default: () => ({}),
   }),
   messages: Annotation<BaseMessage[]>({
     reducer: (a, b) => a.concat(b),
@@ -243,12 +296,21 @@ async function claudeAgentNode(
   const sources = (getCitations()["claude"] ?? []).map((c) => c.url);
   const score = parseScore(text);
 
-  console.log(`[${ts()}] ✔ THE CINEPHILE done — ${logger.callCount} tool calls · confidence ${score}/10`);
+  console.log(`[${ts()}] ✔ THE CINEPHILE done — ${logger.callCount} tool calls · confidence ${score}/10 · tokens in/out: ${logger.tokens.input.toLocaleString()}/${logger.tokens.output.toLocaleString()} (total ${logger.tokens.total.toLocaleString()})`);
+
+  console.log(`  [${ts()}] Cinephile · generating voice…`);
+  const claudeAudioUrl = await generateAgentVoice("claude", text, state.runId).catch((e) => {
+    console.warn(`  [${ts()}] Cinephile · voice generation failed: ${e.message}`);
+    return null;
+  });
+  if (claudeAudioUrl) console.log(`  [${ts()}] Cinephile · audio saved → ${claudeAudioUrl}`);
 
   return {
     arguments: { ...state.arguments, claude: { text, sources, score } },
     messages: [last],
     unverified_claims: parseUnverifiedClaims(text),
+    tokenUsage: { claude: logger.tokens },
+    ...(claudeAudioUrl ? { audioUrls: { claude: claudeAudioUrl } } : {}),
   };
 }
 
@@ -272,12 +334,21 @@ async function gptAgentNode(
   const sources = (getCitations()["gpt"] ?? []).map((c) => c.url);
   const score = parseScore(text);
 
-  console.log(`[${ts()}] ✔ THE CONTRARIAN done — ${logger.callCount} tool calls · confidence ${score}/10`);
+  console.log(`[${ts()}] ✔ THE CONTRARIAN done — ${logger.callCount} tool calls · confidence ${score}/10 · tokens in/out: ${logger.tokens.input.toLocaleString()}/${logger.tokens.output.toLocaleString()} (total ${logger.tokens.total.toLocaleString()})`);
+
+  console.log(`  [${ts()}] Contrarian · generating voice…`);
+  const gptAudioUrl = await generateAgentVoice("gpt", text, state.runId).catch((e) => {
+    console.warn(`  [${ts()}] Contrarian · voice generation failed: ${e.message}`);
+    return null;
+  });
+  if (gptAudioUrl) console.log(`  [${ts()}] Contrarian · audio saved → ${gptAudioUrl}`);
 
   return {
     arguments: { ...state.arguments, gpt: { text, sources, score } },
     messages: [last],
     unverified_claims: parseUnverifiedClaims(text),
+    tokenUsage: { gpt: logger.tokens },
+    ...(gptAudioUrl ? { audioUrls: { gpt: gptAudioUrl } } : {}),
   };
 }
 
@@ -301,12 +372,21 @@ async function geminiAgentNode(
   const sources = (getCitations()["gemini"] ?? []).map((c) => c.url);
   const score = parseScore(text);
 
-  console.log(`[${ts()}] ✔ THE POPULIST done — ${logger.callCount} tool calls · confidence ${score}/10`);
+  console.log(`[${ts()}] ✔ THE POPULIST done — ${logger.callCount} tool calls · confidence ${score}/10 · tokens in/out: ${logger.tokens.input.toLocaleString()}/${logger.tokens.output.toLocaleString()} (total ${logger.tokens.total.toLocaleString()})`);
+
+  console.log(`  [${ts()}] Populist · generating voice…`);
+  const geminiAudioUrl = await generateAgentVoice("gemini", text, state.runId).catch((e) => {
+    console.warn(`  [${ts()}] Populist · voice generation failed: ${e.message}`);
+    return null;
+  });
+  if (geminiAudioUrl) console.log(`  [${ts()}] Populist · audio saved → ${geminiAudioUrl}`);
 
   return {
     arguments: { ...state.arguments, gemini: { text, sources, score } },
     messages: [last],
     unverified_claims: parseUnverifiedClaims(text),
+    tokenUsage: { gemini: logger.tokens },
+    ...(geminiAudioUrl ? { audioUrls: { gemini: geminiAudioUrl } } : {}),
   };
 }
 
@@ -344,9 +424,21 @@ Synthesize these arguments and assign win probabilities to each nominee.`;
   const odds = parseOdds(text, state.nominees);
 
   const winner = Object.entries(odds).sort(([, a], [, b]) => b - a)[0];
-  console.log(`[${ts()}] ✔ THE ODDSMAKER done — predicted winner: ${winner?.[0]} (${((winner?.[1] ?? 0) * 100).toFixed(1)}%)`);
+  console.log(`[${ts()}] ✔ THE ODDSMAKER done — predicted winner: ${winner?.[0]} (${((winner?.[1] ?? 0) * 100).toFixed(1)}%) · tokens in/out: ${logger.tokens.input.toLocaleString()}/${logger.tokens.output.toLocaleString()} (total ${logger.tokens.total.toLocaleString()})`);
 
-  return { odds, messages: [last] };
+  console.log(`  [${ts()}] Oddsmaker · generating voice…`);
+  const summaryAudioUrl = await generateAgentVoice("summarizer", text, state.runId).catch((e) => {
+    console.warn(`  [${ts()}] Oddsmaker · voice generation failed: ${e.message}`);
+    return null;
+  });
+  if (summaryAudioUrl) console.log(`  [${ts()}] Oddsmaker · audio saved → ${summaryAudioUrl}`);
+
+  return {
+    odds,
+    messages: [last],
+    tokenUsage: { oddsmaker: logger.tokens },
+    ...(summaryAudioUrl ? { audioUrls: { summarizer: summaryAudioUrl } } : {}),
+  };
 }
 
 // ─── Graph ────────────────────────────────────────────────────────────────────

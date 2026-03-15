@@ -25,3 +25,22 @@ body {
     text-wrap: balance;
   }
 }
+
+@keyframes waveBar {
+  0%, 100% { transform: scaleY(0.25); }
+  50%       { transform: scaleY(1); }
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.animate-wave {
+  animation: waveBar 0.7s ease-in-out infinite;
+  transform-origin: bottom;
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.4s ease-out forwards;
+}

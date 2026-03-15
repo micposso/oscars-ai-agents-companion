@@ -4,6 +4,7 @@ import path from "path";
 
 config({ path: path.resolve(process.cwd(), ".env.local") });
 
+import { randomUUID } from "crypto";
 import { debateGraph } from "../lib/debateGraph";
 import { getCitations } from "../lib/tools";
 import { getNominees, listCategories } from "../data/nominees";
@@ -55,10 +56,13 @@ async function main() {
   NOMINEES.forEach((n, i) => console.log(`  ${i + 1}. ${n}`));
   console.log(`\nStarting debate...\n`);
 
+  const runId = randomUUID();
   const startedAt = Date.now();
 
+  console.log(`  Run ID: ${runId}\n`);
+
   const state = await debateGraph.invoke(
-    { nominees: NOMINEES },
+    { nominees: NOMINEES, runId },
     { recursionLimit: 50 }
   );
 
@@ -67,9 +71,9 @@ async function main() {
   // ── Agent arguments ────────────────────────────────────────────────────────
 
   const agents = [
-    { key: "claude" as const, label: '🎬  THE CINEPHILE   (Claude Sonnet)', citationKey: "claude" },
-    { key: "gpt"    as const, label: '🎲  THE CONTRARIAN  (GPT-4o)',        citationKey: "gpt"    },
-    { key: "gemini" as const, label: '📣  THE POPULIST    (Gemini 1.5 Pro)', citationKey: "gemini" },
+    { key: "claude" as const, label: '🎬  THE CINEPHILE   (Claude Sonnet 4.6)', citationKey: "claude",    tokenKey: "claude"    },
+    { key: "gpt"    as const, label: '🎲  THE CONTRARIAN  (GPT-4.1)',           citationKey: "gpt",       tokenKey: "gpt"       },
+    { key: "gemini" as const, label: '📣  THE POPULIST    (Gemini 2.5 Pro)',    citationKey: "gemini",    tokenKey: "gemini"    },
   ];
 
   const citations = getCitations();
@@ -116,10 +120,46 @@ async function main() {
     });
   }
 
-  // ── Summary ────────────────────────────────────────────────────────────────
+  // ── Token usage ────────────────────────────────────────────────────────────
+
+  section("🔢  TOKEN USAGE");
+
+  const TOKEN_ROWS = [
+    { key: "claude",    label: "The Cinephile   (Claude Sonnet 4.6)" },
+    { key: "gpt",       label: "The Contrarian  (GPT-4.1)"           },
+    { key: "gemini",    label: "The Populist    (Gemini 2.5 Pro)"    },
+    { key: "oddsmaker", label: "The Oddsmaker   (GPT-4o-mini)"       },
+  ];
+
+  let grandTotal = 0;
+  console.log(`\n  ${"Agent".padEnd(42)} ${"In".padStart(8)} ${"Out".padStart(8)} ${"Total".padStart(10)}`);
+  console.log(`  ${"─".repeat(72)}`);
+  for (const row of TOKEN_ROWS) {
+    const t = state.tokenUsage?.[row.key];
+    if (t) {
+      grandTotal += t.total;
+      console.log(
+        `  ${row.label.padEnd(42)} ${t.input.toLocaleString().padStart(8)} ${t.output.toLocaleString().padStart(8)} ${t.total.toLocaleString().padStart(10)}`
+      );
+    }
+  }
+  console.log(`  ${"─".repeat(72)}`);
+  console.log(`  ${"GRAND TOTAL".padEnd(42)} ${" ".padStart(8)} ${" ".padStart(8)} ${grandTotal.toLocaleString().padStart(10)}`);
+
+  // ── Audio files ────────────────────────────────────────────────────────────
+
+  if (Object.keys(state.audioUrls ?? {}).length > 0) {
+    section("🎙  AUDIO FILES");
+    console.log();
+    for (const [agent, url] of Object.entries(state.audioUrls)) {
+      console.log(`  ${agent.padEnd(12)} public${url}`);
+    }
+  }
+
+  // ── Footer ─────────────────────────────────────────────────────────────────
 
   console.log(`\n${HR2}`);
-  console.log(`  Debate completed in ${elapsed}s  ·  ${state.messages.length} agent turns`);
+  console.log(`  Completed in ${elapsed}s  ·  ${state.messages.length} agent turns  ·  ${grandTotal.toLocaleString()} total tokens`);
   console.log(HR2 + "\n");
 }
 
