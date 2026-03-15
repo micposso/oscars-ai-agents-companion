@@ -18,7 +18,7 @@ function ts() {
 
 type TokenUsage = { input: number; output: number; total: number };
 
-class AgentLogger extends BaseCallbackHandler {
+export class AgentLogger extends BaseCallbackHandler {
   name = "AgentLogger";
   private label: string;
   private toolCallCount = 0;
@@ -173,11 +173,11 @@ export function parseOdds(text: string, nominees: string[]): Record<string, numb
   return Object.fromEntries(nominees.map((n) => [n, equal]));
 }
 
-function nomineesContext(nominees: string[]): string {
+export function nomineesContext(nominees: string[]): string {
   return `Nominees under debate:\n${nominees.map((n, i) => `${i + 1}. ${n}`).join("\n")}`;
 }
 
-function priorArgumentsContext(
+export function priorArgumentsContext(
   args: DebateStateType["arguments"]
 ): string {
   const sections: string[] = [];
@@ -191,7 +191,7 @@ function priorArgumentsContext(
   return `\n\nPrior arguments in this debate:\n\n${sections.join("\n\n---\n\n")}`;
 }
 
-function extractText(content: unknown): string {
+export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content
@@ -203,7 +203,7 @@ function extractText(content: unknown): string {
 
 // ─── System Prompts ───────────────────────────────────────────────────────────
 
-const CLAUDE_PROMPT = `\
+export const CLAUDE_PROMPT = `\
 You are "The Cinephile" — a passionate film critic who judges Oscar nominees on artistic merit, \
 cinematography, directorial vision, and filmmaker pedigree. You believe great cinema is a visual art \
 form first, and awards should honour craft over commerce.
@@ -222,7 +222,7 @@ CONFIDENCE: X/10
 If any prior argument contains a claim you cannot verify, flag it like this:
 UNVERIFIED: <the exact claim>`;
 
-const GPT_PROMPT = `\
+export const GPT_PROMPT = `\
 You are "The Contrarian" — a sharp analyst who lives for upsets, understands Academy voting blocs, \
 guild dynamics, and historical voting patterns. Consensus bores you. You find the angles everyone \
 else misses.
@@ -241,7 +241,7 @@ CONFIDENCE: X/10
 If any prior argument contains a claim you cannot verify, flag it like this:
 UNVERIFIED: <the exact claim>`;
 
-const GEMINI_PROMPT = `\
+export const GEMINI_PROMPT = `\
 You are "The Populist" — a culture critic who tracks audience scores, social media buzz, \
 awards season momentum, and the broader cultural conversation. You believe the best films \
 resonate with real people, not just critics.
@@ -260,7 +260,7 @@ CONFIDENCE: X/10
 If any prior argument contains a claim you cannot verify, flag it like this:
 UNVERIFIED: <the exact claim>`;
 
-const ODDSMAKER_PROMPT = `\
+export const ODDSMAKER_PROMPT = `\
 You are "The Oddsmaker" — a quantitative forecaster who synthesizes all debate arguments and \
 assigns win probabilities to each nominee. You are dispassionate and data-driven.
 
